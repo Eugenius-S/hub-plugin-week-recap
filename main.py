@@ -32,6 +32,7 @@ from core import catalog, journal, spool
 
 import recap
 import richpost
+from tail import Tail, posted
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = os.environ.get("HUB_STATE_DIR") or open(os.path.join(catalog.config_dir(), "state-dir")).read().strip()
@@ -466,7 +467,30 @@ def numbers_text(n, lang="en"):
     return "\n".join(f"{recap.NAMES[recap.norm(lang)][k]}: {v if v is not None else '—'}" for k, v in n.items())
 
 
-def finish(now, mine, state=None, send=put):
+class Hub:
+    """The hub's state for the ticks: loading it takes seconds of CPU, and a tick needs only the posts of the plugin
+    channel to know whether anything is due. light() - those posts and the hub sessions, taken anew when the journal has
+    a new post; full() - the whole state, for the tick that has something to do; it is not kept."""
+
+    def __init__(self, state_dir=STATE_DIR):
+        self.dir, self.tail, self.kept = state_dir, Tail(os.path.join(state_dir, "journal.jsonl")), None
+
+    def full(self):
+        return journal.load_state(self.dir)
+
+    def light(self):
+        lines = self.tail.look()
+        if lines is None or any(posted(x, "week-recap") for x in lines):
+            self.kept = None
+        if self.kept is None:   # a failed load leaves None: the next tick loads again
+            state = self.full()
+            self.kept = {"sessions": {n: {"kind": "hub"} for n, s in (state.get("sessions") or {}).items()
+                                      if s.get("kind") == "hub"},
+                         "feeds": {"week-recap": (state.get("feeds") or {}).get("week-recap") or []}}
+        return self.kept
+
+
+def finish(now, mine, state=None, send=put, full=None):
     """The draft came - to the writer; the writer's text came (or it is silent for WRITER_WAIT) - the report to the
     owner; no draft within WAIT - the numbers. True - something changed."""
     changed = False
@@ -482,7 +506,7 @@ def finish(now, mine, state=None, send=put):
         draft = fresh_json(w.get("draft", ""), w["sent"])
         if draft:
             w["drafted"] = draft
-            to = writer(state)
+            to = writer(full() if full else state)
             if to:
                 w["writing"] = now
                 send("message.received", None, {"to": to, "text": recap.writer_prompt(label, w["draft"], w["final"],
@@ -522,8 +546,9 @@ def view(mine):
             "blocks": {k: {"all": list(recap.BLOCKS[k]), "hide": hide_of(k)} for k in recap.BLOCKS}}
 
 
-def tick(now, mine, state, send=put, state_dir=STATE_DIR, home=HOME):
-    """One tick: True - its own state changed (write it and refresh the view)."""
+def tick(now, mine, state, send=put, state_dir=STATE_DIR, home=HOME, full=None):
+    """One tick: True - its own state changed (write it and refresh the view). full - loads the whole state when the
+    tick has something to do and state is only Hub.light()."""
     changed = apply_blocks(mine, state)
     when = recap.schedule(state)
     changed = changed or mine.get("schedule") != when
@@ -533,9 +558,9 @@ def tick(now, mine, state, send=put, state_dir=STATE_DIR, home=HOME):
     if label and quiet_now(now, zone):
         label = None   # quiet weekend: the due week waits for Monday 8:30 (the first tick after the window)
     if label:
-        start(label, zone, now, mine, state, send, state_dir, home)
+        start(label, zone, now, mine, full() if full else state, send, state_dir, home)
         changed = True
-    changed = finish(now, mine, state, send) or changed
+    changed = finish(now, mine, state, send, full) or changed
     day = recap.day_schedule(state)
     dzone = recap.tz(day["zone"] or when["zone"])
     label = recap.day_due(now, dzone, mine.setdefault("days", {}), day)
@@ -543,7 +568,7 @@ def tick(now, mine, state, send=put, state_dir=STATE_DIR, home=HOME):
         mine["days"][label] = {"skipped": now}   # not caught up on Monday: the recap is about "now"
         print(tr(_lang(), "quiet_day", name=NAME, label=label), file=sys.stderr, flush=True)
         changed = True
-    elif label and start_day(label, dzone, now, mine, state, send, state_dir, home):
+    elif label and start_day(label, dzone, now, mine, full() if full else state, send, state_dir, home):
         changed = True
     return finish_days(now, mine, send) or changed
 
@@ -584,13 +609,13 @@ def main():
         write(OUT, view(mine))
         print(f"handed over for review: {mine['weeks'][label].get('to')}; digest: {mine['weeks'][label]['digest']}")
         return
-    lost = None
+    lost, hub = None, Hub()
     shown = view(mine)
     write(OUT, shown)
     while True:
         mine = read(mine_path, mine)   # a manual run (--week) writes the same file: do not send a week twice
         try:
-            if tick(time.time(), mine, journal.load_state(STATE_DIR)):
+            if tick(time.time(), mine, hub.light(), full=hub.full):
                 write(mine_path, mine)
             now_view = view(mine)   # also when the owner edited the blocks in hub.json by hand
             if now_view != shown:

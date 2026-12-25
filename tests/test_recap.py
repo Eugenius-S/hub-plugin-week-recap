@@ -257,6 +257,83 @@ class TextAnswer(unittest.TestCase):
         self.assertIn("form q3 from analyst: Q3? → answered in 10 min: текстом", recap.digest("W", self.T - 1, self.T + 9999, m, ZONE))
 
 
+class LoadsTheStateOnlyWhenDue(unittest.TestCase):
+    """The main loop's tick: the whole state of the hub is loaded only when the tick has something to do."""
+
+    def setUp(self):
+        self.dir = journal_dir([])
+        self.journal = os.path.join(self.dir, "journal.jsonl")
+        self.home = os.path.join(self.dir, "week-recap")
+        self.n, self.loads, self.sent = 0, 0, []
+        self.state = {"sessions": {"hub-core": {"kind": "hub", "state": "idle"}, "analyst": {"role": "agent", "state": "idle"}},
+                      "feeds": {"week-recap": []}}
+        self.mine = {"weeks": {}}
+        for p in (say("en"), mock.patch.object(main.journal, "load_state", self.load)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.append("core.started")
+        self.post(BERLIN_9["text"])
+        self.post(DAY_OFF["text"])
+        self.hub = main.Hub(self.dir)
+
+    def load(self, path):
+        self.loads += 1
+        return json.loads(json.dumps(self.state))
+
+    def append(self, type_, **data):
+        self.n += 1
+        with open(self.journal, "a") as f:
+            f.write(json.dumps({"seq": self.n, "ts": self.n, "type": type_, "data": data}, separators=(",", ":")) + "\n")
+
+    def post(self, text):
+        self.state["feeds"]["week-recap"].append({"by": "owner", "text": text})
+        self.append("ext.post", plugin="week-recap", text=text)
+
+    def tick(self, now):
+        self.loads = 0
+        main.tick(now, self.mine, self.hub.light(), lambda *a: self.sent.append(a), self.dir, self.home, full=self.hub.full)
+        return self.loads
+
+    def test_idle_ticks_do_not_load_it(self):
+        self.assertEqual(self.tick(at(2026, 10, 12, 8)), 1)   # the first look
+        for m in range(1, 30):
+            self.append("turn.tool", text="week-recap")       # the hub works on, nothing for this plugin
+            self.assertEqual(self.tick(at(2026, 10, 12, 8, m)), 0)
+
+    def test_the_due_week_loads_it_once(self):
+        self.tick(at(2026, 10, 12, 8))
+        self.assertEqual(self.tick(at(2026, 10, 12, 9)), 1)
+        self.assertEqual(self.sent[0][2]["to"], "analyst")   # the reviewer is taken from the whole state
+        self.assertEqual(self.tick(at(2026, 10, 12, 9, 1)), 0)
+
+    def test_the_due_day_loads_it(self):
+        self.mine = {"weeks": {"2026-W41": {"notified": 1}}}
+        self.post("day: 09:00 Europe/Berlin")
+        self.tick(at(2026, 10, 12, 8))
+        with mock.patch.object(main.recap, "open_now", lambda *a: None), \
+                mock.patch.object(main.recap, "other_open", lambda *a: {}):
+            self.assertEqual(self.tick(at(2026, 10, 12, 9)), 1)
+
+    def test_a_post_in_the_channel_is_seen_at_the_next_tick(self):
+        self.tick(at(2026, 10, 12, 8))
+        self.post("schedule: mon 08:01 Europe/Berlin")
+        self.assertEqual(self.tick(at(2026, 10, 12, 8, 1)), 2)   # the new schedule, and the week it makes due
+        self.assertEqual(self.mine["schedule"]["minute"], 1)
+        self.assertTrue(self.sent)
+
+    def test_a_rotated_journal_is_read_anew(self):
+        self.tick(at(2026, 10, 12, 8))
+        os.unlink(self.journal)
+        self.append("core.snapshot")
+        self.assertEqual(self.tick(at(2026, 10, 12, 8, 1)), 1)
+        self.assertEqual(self.tick(at(2026, 10, 12, 8, 2)), 0)
+
+    def test_a_failed_load_is_repeated(self):
+        with mock.patch.object(self.hub, "full", side_effect=ValueError):
+            self.assertRaises(ValueError, self.hub.light)
+        self.assertEqual(self.tick(at(2026, 10, 12, 8)), 1)
+
+
 class Flow(unittest.TestCase):
     def setUp(self):
         self.state = journal_dir([WEEK])
@@ -1383,7 +1460,7 @@ class Language(unittest.TestCase):
         for key in ("description", "why"):
             self.assertNotRegex(man[key], CYRILLIC, key)
             self.assertRegex(man["i18n"]["ru"][key], CYRILLIC, key)
-        self.assertEqual(man["version"], "2.8.4")
+        self.assertEqual(man["version"], "2.8.9")
 
 
 def node(prog):
