@@ -5,6 +5,7 @@ English; the prompt tells them which language to write the report in. What the o
 fallback, the schedule words, month names) is en/ru by the hub language."""
 import datetime
 import glob
+import gzip
 import importlib.util
 import json
 import os
@@ -12,6 +13,7 @@ import re
 import statistics
 import sys
 import zoneinfo
+import zlib
 
 
 class SyncMissing(RuntimeError):
@@ -246,31 +248,57 @@ def due(now, zone, done, when=DEFAULT, started=None):
 
 
 def journals(state_dir):
-    """The archive and the current journal: old journals lie whole in journal-archive (rotation)."""
-    return sorted(glob.glob(os.path.join(state_dir, "journal-archive", "journal-*.jsonl"))) + \
-        [os.path.join(state_dir, "journal.jsonl")]
+    """The current journal and the archives: old journals lie whole in journal-archive (rotation), the core keeps the
+    older ones compressed as <name>.gz. Of a plain file and a .gz under one name (the moment of compression) the plain.
+    The current one comes first: it is read right after the listing - a rotation while the archives are unpacked leaves
+    the new journal only a tail of it."""
+    found = {}
+    for path in sorted(glob.glob(os.path.join(state_dir, "journal-archive", "journal-*.jsonl*"))):   # plain before .gz
+        if path.endswith((".jsonl", ".jsonl.gz")):   # not the caches next to an archive (*.index.json and the like)
+            found.setdefault(path.removesuffix(".gz"), path)
+    return [os.path.join(state_dir, "journal.jsonl"), *found.values()]
+
+
+def _open(path):
+    """The journal as it lies now: a file listed a moment ago may have been compressed since. None - gone."""
+    plain = path.removesuffix(".gz")
+    for name, how in ((plain, open), (plain + ".gz", gzip.open), (plain, open)):   # the last: decompressed meanwhile
+        try:
+            return how(name, "rb")
+        except OSError:
+            pass
+    return None
 
 
 def events(paths, start, end):
     """Events with ts in [start, end) from all journals, without repeats (archives overlap), in order."""
     out = {}
     for path in paths:
-        try:
-            f = open(path, "rb")
-        except OSError:
+        f = _open(path)
+        if f is None:
             continue
         with f:
-            for line in f:
-                if b'"ts"' not in line:
+            try:
+                # an archive keeps the time of its last write, compressed too: untouched since before the period (an hour
+                # to spare) - nothing of the period is in it, and it need not be unpacked
+                if os.fstat(f.fileno()).st_mtime < start - 3600:
                     continue
-                try:
-                    e = json.loads(line)
-                except ValueError:
-                    continue
-                ts, seq = e.get("ts") or 0, e.get("seq")
-                if start <= ts < end and seq is not None and e.get("type") != "core.snapshot":
-                    out[seq] = {**e, "data": clean(e.get("data") or {})}
-    return [out[s] for s in sorted(out)]
+                for line in f:
+                    if b'"ts"' not in line:
+                        continue
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    ts, seq = e.get("ts") or 0, e.get("seq")
+                    if start <= ts < end and seq is not None and e.get("type") != "core.snapshot":
+                        out[seq] = e
+            except (OSError, EOFError, zlib.error) as err:   # a damaged or cut .gz: what was read stays
+                print(f"week-recap: {os.path.basename(f.name)} read only in part: {err}", file=sys.stderr, flush=True)
+    got = [out[s] for s in sorted(out)]
+    for e in got:   # once per event, not per copy of it in the overlapping archives
+        e["data"] = clean(e.get("data") or {})
+    return got
 
 
 

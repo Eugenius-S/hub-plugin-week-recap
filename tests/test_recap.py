@@ -3,6 +3,7 @@ gets, and the en/ru switching of everything the owner reads. Run: python3 -m uni
 pointing at the hub code)."""
 import contextlib
 import datetime
+import gzip
 import io
 import json
 import os
@@ -94,6 +95,96 @@ def journal_dir(parts):
         with open(os.path.join(d, name), "w", encoding="utf-8") as f:
             f.write("".join(json.dumps(e) + "\n" for e in part))
     return d
+
+
+def gzipped(path, keep=False):
+    """The archive kept compressed, as the core does it: <name>.gz with the plain one's time; keep - both lie there."""
+    with open(path, "rb") as f:
+        data = f.read()
+    st = os.stat(path)
+    with open(path + ".gz", "wb") as f:
+        f.write(gzip.compress(data))
+    os.utime(path + ".gz", ns=(st.st_atime_ns, st.st_mtime_ns))
+    if not keep:
+        os.unlink(path)
+    return path + ".gz"
+
+
+class Compressed(unittest.TestCase):
+    """The core keeps archives older than a day as journal-A-B.jsonl.gz."""
+    END = at(2026, 10, 12, 0)
+    ALL = [e["seq"] for e in WEEK[1:12]]
+
+    def read(self, d):
+        return [e["seq"] for e in recap.events(recap.journals(d), MON, self.END)]
+
+    def arc(self, d, i):
+        return os.path.join(d, "journal-archive", f"journal-{i}.jsonl")
+
+    def test_a_week_from_a_compressed_archive_only(self):
+        d = journal_dir([WEEK, []])
+        gzipped(self.arc(d, 0))
+        self.assertEqual(self.read(d), self.ALL)
+
+    def test_plain_and_compressed_archives_without_repeats(self):
+        d = journal_dir([WEEK[:8], WEEK[5:12], WEEK[10:]])
+        gzipped(self.arc(d, 0))
+        self.assertEqual(self.read(d), self.ALL)
+
+    def test_a_pair_under_one_name_is_read_once_and_neighbours_are_not_journals(self):
+        d = journal_dir([WEEK, []])
+        gzipped(self.arc(d, 0), keep=True)
+        for extra in (".index.json", ".items.json", ".gz.conflict-20261226-000000"):
+            open(self.arc(d, 0) + extra, "w").close()
+        self.assertEqual(recap.journals(d), [os.path.join(d, "journal.jsonl"), self.arc(d, 0)])
+
+    def test_a_rotation_while_the_archives_are_read_loses_nothing(self):
+        d = journal_dir([WEEK[:5], WEEK[5:]])
+        live, opened, rotated = os.path.join(d, "journal.jsonl"), recap._open, []
+
+        def rotate_then_open(path):
+            if path != live and not rotated:
+                os.replace(live, self.arc(d, 9))   # the new journal carries only a tail of the old one
+                with open(live, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(WEEK[-1]) + "\n")
+                rotated.append(True)
+            return opened(path)
+
+        with mock.patch.object(recap, "_open", rotate_then_open):
+            self.assertEqual(self.read(d), self.ALL)
+        self.assertTrue(rotated)
+
+    def test_an_archive_compressed_after_the_listing_is_still_read(self):
+        d = journal_dir([WEEK, []])
+        paths = recap.journals(d)
+        gzipped(self.arc(d, 0))
+        self.assertEqual([e["seq"] for e in recap.events(paths, MON, self.END)], self.ALL)
+
+    def test_a_damaged_archive_keeps_what_was_read_and_is_logged(self):
+        big = [ev(1000 + i, at(2026, 10, 7, 10), "message.received", to="hub-core", text=os.urandom(200).hex(), **OWNER)
+               for i in range(2000)]
+        for spoil in (lambda b: b[:len(b) // 2],                             # cut short: EOFError
+                      lambda b: b[:len(b) // 2] + b"\xff" * 64 + b[len(b) // 2 + 64:],   # zlib.error
+                      lambda b: b"not gzip at all"):                         # OSError
+            d = journal_dir([big, [WEEK[1]]])
+            path = gzipped(self.arc(d, 0))
+            with open(path, "rb") as f:
+                data = f.read()
+            with open(path, "wb") as f:
+                f.write(spoil(data))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                got = self.read(d)
+            self.assertIn(WEEK[1]["seq"], got)   # the next files are read
+            if data[:2] == spoil(data)[:2]:
+                self.assertGreater(len(got), 100)
+            self.assertIn("journal-0.jsonl.gz", err.getvalue())
+
+    def test_an_archive_last_written_before_the_week_is_not_unpacked(self):
+        d = journal_dir([WEEK[1:5], WEEK[5:]])
+        gzipped(self.arc(d, 0))
+        os.utime(self.arc(d, 0) + ".gz", (MON - 86400, MON - 86400))
+        self.assertEqual(self.read(d), [e["seq"] for e in WEEK[5:12]])
 
 
 class Isolation(unittest.TestCase):
@@ -1460,7 +1551,7 @@ class Language(unittest.TestCase):
         for key in ("description", "why"):
             self.assertNotRegex(man[key], CYRILLIC, key)
             self.assertRegex(man["i18n"]["ru"][key], CYRILLIC, key)
-        self.assertEqual(man["version"], "2.8.9")
+        self.assertEqual(man["version"], "2.8.10")
 
 
 def node(prog):
